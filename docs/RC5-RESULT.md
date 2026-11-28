@@ -61,7 +61,28 @@ aapt2 dump badging dist/SberBoom-WiFi-Audio-rc5-debug.apk
 sha256sum *.apk > SHA256SUMS.txt
 ```
 
-Ожидаемые артефакты: `SberBoom-WiFi-Audio-rc5-debug` и `android-test-and-lint-reports`. Ссылка на run, commit, SHA-256 CI APK, число tests и lint будут добавлены после фактического завершения CI. До этого RC5 CI не считается подтверждённым.
+Фактический результат: GitHub Actions [run 46201969331](https://github.com/drdroid78/SberBoom-WiFi-Audio/actions/runs/46201969331), attempt 1, событие `push`, ветка `android-rc4`, code commit `192fc89ad6cc6d4f3b1d0362dc8a5a3292679305`, conclusion `success`.
+
+| Проверка в чистом Linux CI | Фактический результат |
+|---|---|
+| Python `test_protocol.py` | **11 tests, OK** |
+| `:app:testDebugUnitTest` | **42 tests, 0 failures, 0 errors, 0 skipped** |
+| `:app:lintDebug` | **0 errors, 54 warnings** |
+| `:app:assembleDebug` | **BUILD SUCCESSFUL in 2m 22s** |
+| APK signature | `Verifies`; v1=false, v2=true |
+| APK SHA-256 | `42a5d0327ce9568b4e56b38b5fdc3f13a3359952965d8b2e4e98d592b66afecf` |
+
+CI APK:
+
+- файл: `SberBoom-WiFi-Audio-rc5-debug.apk`;
+- размер: `13 778 650` байт;
+- package: `ru.drdroid78.sberboom.debug`;
+- versionCode/versionName: `5` / `1.0.1-rc5`;
+- minSdk/targetSdk/compileSdk: `29` / `34` / `34`;
+- launcher: `ru.drdroid78.sberboom.ui.MainActivity`;
+- debug signing certificate SHA-256: `c2cdd96787f21b7e6e0c8174343bebf1632591c761978bb45b608c851ef75f4e`.
+
+Скачанные артефакты `SberBoom-WiFi-Audio-rc5-debug` и `android-test-and-lint-reports`, run/job JSON и текстовые логи сохранены в `artifacts/handoff-rc5/ci/rc5/run-46201969331/`. SHA-256 APK повторно вычислен локально и совпал с CI `SHA256SUMS.txt`; JDK 17 `apksigner` подтвердил подпись, строки `aapt2 dump badging` совпали с CI. Это подтверждает стандартную CI-сборку, но не аппаратное воспроизведение звука.
 
 ## Аппаратная приёмка
 
