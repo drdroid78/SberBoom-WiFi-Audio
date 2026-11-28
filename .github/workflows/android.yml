@@ -37,13 +37,13 @@ jobs:
       - name: Verify and package APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/SberBoom-WiFi-Audio-rc4-debug.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/SberBoom-WiFi-Audio-rc4-debug.apk
-          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging dist/SberBoom-WiFi-Audio-rc4-debug.apk > dist/apk-info.txt
+          cp app/build/outputs/apk/debug/app-debug.apk dist/SberBoom-WiFi-Audio-rc5-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose dist/SberBoom-WiFi-Audio-rc5-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging dist/SberBoom-WiFi-Audio-rc5-debug.apk > dist/apk-info.txt
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: SberBoom-WiFi-Audio-rc4-debug
+          name: SberBoom-WiFi-Audio-rc5-debug
           path: dist/
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

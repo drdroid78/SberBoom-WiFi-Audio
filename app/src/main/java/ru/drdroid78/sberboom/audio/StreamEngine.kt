@@ -7,6 +7,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,8 +31,11 @@ import ru.drdroid78.sberboom.protocol.StarPtpPacket
 import ru.drdroid78.sberboom.protocol.StarPtpPeer
 import ru.drdroid78.sberboom.util.DiagLog
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import ru.drdroid78.sberboom.protocol.StarPtpClock
+import ru.drdroid78.sberboom.protocol.StarPtpPeerGroup
 
 /**
  * Движок потока: SberCast StarCommand(160) StartStreaming + Opus/UDP.
@@ -47,7 +53,10 @@ class StreamEngine(private val context: Context) {
             val host: String,
             val udpPort: Int,
             val source: String,
-            val jwtUsed: Boolean
+            val jwtUsed: Boolean,
+            val targetCount: Int = 1,
+            val hosts: List<String> = listOf(host),
+            val udpPorts: List<Int> = listOf(udpPort)
         ) : State()
         data class Error(val message: String) : State()
     }
@@ -69,8 +78,23 @@ class StreamEngine(private val context: Context) {
         val source: PcmSource,
         val clientName: String,
         val clientId: String,
-        val certificatePin: String? = null
-    )
+        val certificatePin: String? = null,
+        val additionalTargets: List<SpeakerTarget> = emptyList()
+    ) {
+        fun resolvedTargets(): List<SpeakerTarget> = buildList {
+            add(
+                SpeakerTarget(
+                    host = host,
+                    wsPort = wsPort,
+                    speakerId = speakerId,
+                    pinToken = pinToken,
+                    jwt = jwt,
+                    certificatePin = certificatePin
+                )
+            )
+            addAll(additionalTargets)
+        }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<State>(State.Idle)
@@ -82,11 +106,10 @@ class StreamEngine(private val context: Context) {
     private val gate = SessionGate()
     private val lifecycle = Mutex()
     private val starting = AtomicReference<Pair<SessionGate.Ticket, Job>?>(null)
-    private var client: SberBoomClient? = null
-    private var sender: UdpAudioSender? = null
+    private var runtimeTargets: List<RuntimeTarget> = emptyList()
+    private var sender: UdpAudioFanout? = null
     private var encoder: OpusEncoder? = null
-    @Volatile private var ptpPeer: StarPtpPeer? = null
-    private var sessionId: String = ""
+    @Volatile private var ptpSession: PtpSession? = null
     private var masterId: String = ""
     private var senderId: String = ""
     private var sourceThread: Thread? = null
@@ -99,6 +122,40 @@ class StreamEngine(private val context: Context) {
     var lastSettingsJson: String = ""
         private set
 
+    private data class RuntimeTarget(
+        val target: SpeakerTarget,
+        val client: SberBoomClient,
+        val ptpAddress: InetSocketAddress,
+        val sessionId: String,
+        var startAttempted: Boolean = false
+    )
+
+    private interface PtpSession : java.io.Closeable {
+        fun start()
+        fun estimate(target: RuntimeTarget): StarPtpClock.Estimate?
+    }
+
+    private class SinglePtpSession(
+        private val peer: StarPtpPeer,
+        private val target: RuntimeTarget
+    ) : PtpSession {
+        override fun start() = peer.start()
+        override fun estimate(target: RuntimeTarget): StarPtpClock.Estimate? =
+            if (target === this.target) peer.estimate() else null
+
+        override fun close() = peer.close()
+    }
+
+    private class GroupPtpSession(
+        private val peer: StarPtpPeerGroup
+    ) : PtpSession {
+        override fun start() = peer.start()
+        override fun estimate(target: RuntimeTarget): StarPtpClock.Estimate? =
+            peer.estimate(target.ptpAddress)
+
+        override fun close() = peer.close()
+    }
+
     suspend fun start(config: Config): Result<Unit> = withContext(Dispatchers.IO) {
         lifecycle.withLock {
             val ticket = gate.begin() ?: return@withLock Result.failure(IllegalStateException("Предыдущая сессия ещё не завершена"))
@@ -110,110 +167,202 @@ class StreamEngine(private val context: Context) {
                     if (!gate.isStarting(ticket)) throw kotlinx.coroutines.CancellationException("Остановка сессии")
                 }
                 checkStarting()
-                require(config.host.isNotBlank() && config.clientId.isNotBlank()) {
-                    "Не заданы адрес динамика или ID устройства-источника"
+                val targets = config.resolvedTargets()
+                MultiRoomPlan.validate(targets)
+                require(config.clientId.isNotBlank()) {
+                    "Не задан ID устройства-источника"
                 }
-                JwtInfo.validationError(config.jwt)?.let { throw IllegalStateException(it) }
+                targets.forEach { target ->
+                    JwtInfo.validationError(target.jwt)?.let { throw IllegalStateException("${target.host}: $it") }
+                }
                 val sourceDeviceId = config.clientId.trim()
-                _state.value = State.Connecting("Подключение к ${config.host}:${config.wsPort}")
-                val c = SberBoomClient(config.host, config.wsPort, config.clientName, sourceDeviceId, config.certificatePin)
-                client = c
-                c.setTokens(config.pinToken, config.jwt)
-                c.connect().getOrThrow()
-                checkStarting()
-                val speaker = config.speakerId.trim().ifEmpty {
-                    c.fetchMetaData()?.serialNumber.orEmpty()
+                masterId = sourceDeviceId
+                senderId = sourceDeviceId
+                _state.value = State.Connecting("Подключение к ${targets.size} динамик(ам)")
+
+                val runtimes = targets.map { target ->
+                    RuntimeTarget(
+                        target = target,
+                        client = SberBoomClient(
+                            target.host,
+                            target.wsPort,
+                            config.clientName,
+                            sourceDeviceId,
+                            target.certificatePin
+                        ),
+                        ptpAddress = InetSocketAddress(
+                            InetAddress.getByName(target.host),
+                            StarPtpPacket.PORT
+                        ),
+                        sessionId = Protocol.newSessionId()
+                    ).also { it.client.setTokens(target.pinToken, target.jwt) }
+                }
+                runtimeTargets = runtimes
+                coroutineScope {
+                    runtimes.map { runtime -> async { runtime.client.connect().getOrThrow() } }.awaitAll()
                 }
                 checkStarting()
-                if (config.speakerId.isBlank() && speaker.isNotEmpty()) AppPrefs(context).speakerId = speaker
-                // The stock sender is its own timing master; the speaker serial is identity metadata only.
-                masterId = sourceDeviceId
-                sessionId = Protocol.newSessionId()
-                senderId = sourceDeviceId
-                if (config.volume in 0..100) c.setVolume(config.volume)
+
+                val primary = runtimes.first()
+                val primarySpeakerId = primary.target.speakerId.trim()
+                if (primarySpeakerId.isBlank()) {
+                    val serial = primary.client.fetchMetaData()?.serialNumber.orEmpty()
+                    if (serial.isNotEmpty()) AppPrefs(context).speakerId = serial
+                }
+                if (config.volume in 0..100) {
+                    coroutineScope {
+                        runtimes.map { runtime ->
+                            async { runCatching { runtime.client.setVolume(config.volume) } }
+                        }.awaitAll()
+                    }
+                }
                 checkStarting()
 
                 val ptpSocket = DatagramSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(StarPtpPacket.PORT))
                 }
-                val peer = try {
-                    StarPtpPeer(
-                        ptpSocket,
-                        InetSocketAddress(config.host, StarPtpPacket.PORT),
-                        intervalUs = 20_000,
-                        onError = { DiagLog.e("StarPTP: ${it.message}") }
-                    )
+                val ptp = try {
+                    if (runtimes.size == 1) {
+                        val peer = StarPtpPeer(
+                            ptpSocket,
+                            runtimes.single().ptpAddress,
+                            intervalUs = 20_000,
+                            onError = { DiagLog.e("StarPTP: ${it.message}") }
+                        )
+                        SinglePtpSession(peer, runtimes.single())
+                    } else {
+                        val peer = StarPtpPeerGroup(
+                            ptpSocket,
+                            runtimes.map { it.ptpAddress },
+                            intervalUs = 20_000,
+                            onError = { DiagLog.e("StarPTP: $it") }
+                        )
+                        GroupPtpSession(peer)
+                    }
                 } catch (t: Throwable) {
                     ptpSocket.close()
                     throw t
                 }
-                ptpPeer = peer
-                peer.start()
-                val readyEstimate = withTimeoutOrNull(2_500) {
-                    var current = peer.estimate()
-                    while (current == null) {
-                        delay(25)
-                        current = peer.estimate()
-                    }
-                    current
+                ptpSession = ptp
+                ptp.start()
+                withTimeoutOrNull(2_500) {
+                    while (runtimes.any { ptp.estimate(it) == null }) delay(25)
                 }
                 checkStarting()
-                requireNotNull(readyEstimate) { "StarPTP не синхронизирован за 2.5 с; StartStreaming не отправлен" }
-
-                // Prepare local resources before requesting remote state. A failed encoder/file must not start the speaker.
-                val s = UdpAudioSender(config.host, Protocol.chooseUdpPort()) { err ->
-                    DiagLog.e(err)
-                    if (gate.isActive(ticket)) requestStop(ticket, err)
+                require(runtimes.all { ptp.estimate(it) != null }) {
+                    "StarPTP не синхронизирован на всех динамиках за 2.5 с; StartStreaming не отправлен"
                 }
-                sender = s
-                val settings = Protocol.audioSettingsJson(s.localAddress(), s.destinationPort, sessionId)
-                lastSettingsJson = settings
+
+                // Prepare local resources before requesting remote state. A failed encoder/file must not start any speaker.
+                val ports = MultiRoomPlan.allocatePorts(runtimes.size)
+                val senders = ArrayList<UdpAudioSender>(runtimes.size)
+                try {
+                    runtimes.forEachIndexed { index, runtime ->
+                        senders += UdpAudioSender(runtime.target.host, ports[index]) { err ->
+                            DiagLog.e("${runtime.target.host}: $err")
+                            if (gate.isActive(ticket)) requestStop(ticket, "${runtime.target.host}: $err")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    senders.forEach { runCatching { it.close() } }
+                    throw t
+                }
+                val out = UdpAudioFanout(senders)
+                sender = out
+                val settings = runtimes.mapIndexed { index, runtime ->
+                    Protocol.audioSettingsJson(
+                        senders[index].localAddress(),
+                        senders[index].destinationPort,
+                        runtime.sessionId
+                    )
+                }
+                lastSettingsJson = settings.first()
                 val enc = OpusEncoder()
                 encoder = enc
-                enc.start { opus -> if (running.get() && gate.isActive(ticket)) s.sendOpus(opus) }
+                enc.start { opus -> if (running.get() && gate.isActive(ticket)) out.sendOpus(opus) }
                 activeSource = config.source
                 config.source.open()
                 checkStarting()
-                val fresh = ptpPeer?.estimate()
-                    ?: error("StarPTP estimate истёк; StartStreaming не отправлен")
-                val offsetMs = Protocol.StartStreamingTiming.offsetMs(fresh.localMinusRemoteUs)
+
+                val fresh = runtimes.map { runtime ->
+                    ptp.estimate(runtime)
+                        ?: error("StarPTP estimate истёк для ${runtime.target.host}; StartStreaming не отправлен")
+                }
                 val monoTimestampMs = Protocol.StartStreamingTiming.monoTimestampMs(
                     System.nanoTime() / 1_000_000L
                 )
-                val syncedMasters = listOf(Protocol.syncedMaster(masterId, offsetMs))
-                DiagLog.i(
-                    "StarPTP готов: offset=$offsetMs ms, path=${fresh.pathDelayUs / 1_000L} ms, " +
-                        "samples=${fresh.samples}; это ещё не подтверждение звука"
-                )
-                val star = Protocol.starCommandAudioStart(
-                    masterId,
-                    sessionId,
-                    senderId,
-                    settings,
-                    monoTimestampMs,
-                    syncedMasters
-                )
+                val commands = runtimes.mapIndexed { index, runtime ->
+                    val estimate = fresh[index]
+                    val offsetMs = Protocol.StartStreamingTiming.offsetMs(estimate.localMinusRemoteUs)
+                    DiagLog.i(
+                        "StarPTP ${runtime.target.host}: offset=$offsetMs ms, " +
+                            "path=${estimate.pathDelayUs / 1_000L} ms, samples=${estimate.samples}; звук не подтверждён"
+                    )
+                    Protocol.starCommandAudioStart(
+                        masterId,
+                        runtime.sessionId,
+                        senderId,
+                        settings[index],
+                        monoTimestampMs,
+                        listOf(Protocol.syncedMaster(masterId, offsetMs))
+                    )
+                }
                 if (!gate.markStartSent(ticket)) throw kotlinx.coroutines.CancellationException("Остановка перед StartStreaming")
-                val reply = c.sendStarCommand(star, 4_000)
+                runtimes.forEach { it.startAttempted = true }
+                val replies = coroutineScope {
+                    runtimes.mapIndexed { index, runtime ->
+                        async { runtime.client.sendStarCommand(commands[index], 4_000) }
+                    }.awaitAll()
+                }
                 checkStarting()
-                require(reply?.accepted == true) { "StartStreaming: нет успешного ответа; UDP не запущен" }
+                replies.forEachIndexed { index, reply ->
+                    require(reply?.accepted == true) {
+                        "StartStreaming ${runtimes[index].target.host}: нет успешного ответа; UDP не запущен"
+                    }
+                }
                 if (!gate.activate(ticket)) throw kotlinx.coroutines.CancellationException("Сессия отменена")
                 running.set(true)
                 startedAt = android.os.SystemClock.elapsedRealtime()
-                _state.value = State.Streaming(config.host, s.destinationPort, config.source.description, true)
-                DiagLog.i("Получен транспортный ACK; звук и PTP на колонке не подтверждены")
+                _state.value = State.Streaming(
+                    config.host,
+                    out.destinationPort,
+                    config.source.description,
+                    true,
+                    runtimes.size,
+                    runtimes.map { it.target.host },
+                    ports
+                )
+                DiagLog.i("Получены транспортные ACK всех динамиков; звук и синхронизация не подтверждены")
                 sourceThread = Thread({ sourceLoop(config.source, ticket, enc) }, "sberboom-audio-source").apply { start() }
                 keepAliveJob = scope.launch {
-                    var missed = 0
+                    val missed = MutableList(runtimes.size) { 0 }
                     while (isActive && gate.isActive(ticket)) {
                         delay(5_000)
                         if (!gate.isActive(ticket)) break
-                        val replyAlive = try { c.sendStarCommand(Protocol.starCommandAudioAlive(masterId, sessionId, senderId), 1_500) }
-                            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                            catch (e: Exception) { null }
-                        missed = if (replyAlive?.accepted == true) 0 else missed + 1
-                        if (missed >= 3) { requestStop(ticket, "Нет подтверждения Alive"); break }
+                        val repliesAlive = coroutineScope {
+                            runtimes.map { runtime ->
+                                async {
+                                    try {
+                                        runtime.client.sendStarCommand(
+                                            Protocol.starCommandAudioAlive(masterId, runtime.sessionId, senderId),
+                                            1_500
+                                        )
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        repliesAlive.forEachIndexed { index, reply ->
+                            missed[index] = if (reply?.accepted == true) 0 else missed[index] + 1
+                            if (missed[index] >= 3) {
+                                requestStop(ticket, "Нет подтверждения Alive: ${runtimes[index].target.host}")
+                                return@launch
+                            }
+                        }
                     }
                 }
                 monitorJob = scope.launch {
@@ -221,13 +370,16 @@ class StreamEngine(private val context: Context) {
                     while (isActive && gate.isActive(ticket)) {
                         delay(1_000)
                         if (!gate.isActive(ticket)) break
-                        if (!c.isConnected || JwtInfo.validationError(config.jwt) != null) {
-                            requestStop(ticket, "Соединение потеряно или JWT истёк")
+                        val disconnected = runtimes.firstOrNull {
+                            !it.client.isConnected || JwtInfo.validationError(it.target.jwt) != null
+                        }
+                        if (disconnected != null) {
+                            requestStop(ticket, "Соединение потеряно или JWT истёк: ${disconnected.target.host}")
                             break
                         }
-                        missedPtp = if (ptpPeer?.estimate() != null) 0 else missedPtp + 1
+                        missedPtp = if (runtimes.all { ptp.estimate(it) != null }) 0 else missedPtp + 1
                         if (missedPtp >= 3) {
-                            requestStop(ticket, "StarPTP не синхронизирован")
+                            requestStop(ticket, "StarPTP не синхронизирован на всех динамиках")
                             break
                         }
                     }
@@ -236,10 +388,10 @@ class StreamEngine(private val context: Context) {
                     while (isActive && gate.isActive(ticket)) {
                         delay(500)
                         _stats.value = Stats(
-                            s.packetsSent.get(),
-                            s.bytesSent.get(),
+                            out.totalPacketsSent(),
+                            out.totalBytesSent(),
                             android.os.SystemClock.elapsedRealtime() - startedAt,
-                            s.lastPacketAgeMs()
+                            out.lastPacketAgeMs()
                         )
                     }
                 }
@@ -310,10 +462,10 @@ class StreamEngine(private val context: Context) {
         gate.requestStop(ticket)
         keepAliveJob?.cancel(); monitorJob?.cancel(); statsJob?.cancel()
         keepAliveJob = null; monitorJob = null; statsJob = null
-        // Stop network output before closing the remote session.
+        // Stop network output before closing the remote sessions.
         runCatching { sender?.close() }
-        runCatching { ptpPeer?.close() }
-        ptpPeer = null
+        runCatching { ptpSession?.close() }
+        ptpSession = null
         val thread = sourceThread
         thread?.interrupt()
         runCatching { activeSource?.close() }
@@ -327,15 +479,39 @@ class StreamEngine(private val context: Context) {
         }
         sourceThread = null
         encoder = null; sender = null
+        val targetsToStop = runtimeTargets.filter { it.startAttempted }
         if (gate.shouldSendStop(ticket) && masterId.isNotEmpty()) {
-            val ack = try {
-                withTimeoutOrNull(1_500) { client?.sendStarCommand(Protocol.starCommandAudioStop(masterId, sessionId, senderId), 1_000) }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { null }
-            if (ack?.accepted != true) DiagLog.w("StopStreaming не подтверждён колонкой")
+            val acks = withTimeoutOrNull(1_500) {
+                coroutineScope {
+                    targetsToStop.map { runtime ->
+                        async {
+                            try {
+                                runtime.client.sendStarCommand(
+                                    Protocol.starCommandAudioStop(
+                                        masterId,
+                                        runtime.sessionId,
+                                        senderId
+                                    ),
+                                    1_000
+                                )
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+            acks?.forEachIndexed { index, ack ->
+                if (ack?.accepted != true) {
+                    DiagLog.w("StopStreaming не подтверждён: ${targetsToStop[index].target.host}")
+                }
+            }
         }
-        runCatching { client?.close() }
-        client = null; masterId = ""; sessionId = ""; senderId = ""
+        runtimeTargets.forEach { runCatching { it.client.close() } }
+        runtimeTargets = emptyList()
+        masterId = ""; senderId = ""
         gate.finish(ticket)
         _stats.value = Stats()
         _state.value = if (error == null) State.Idle else State.Error(error)

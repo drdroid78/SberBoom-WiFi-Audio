@@ -17,13 +17,22 @@ class UdpAudioSender(
     private val port: Int,
     private val onError: (String) -> Unit = {}
 ) {
+    init {
+        require(port in 1..65535) { "UDP-порт вне диапазона: $port" }
+    }
+
     val destinationPort: Int get() = port
     private val target: InetAddress = InetAddress.getByName(host)
-    private val socket = DatagramSocket().apply {
-        // connect() нужен, чтобы localAddress() вернул адрес исходящего интерфейса.
-        connect(target, port)
-        soTimeout = 0
-        sendBufferSize = 256 * 1024
+    private val socket = DatagramSocket().also { socket ->
+        try {
+            // connect() нужен, чтобы localAddress() вернул адрес исходящего интерфейса.
+            socket.connect(target, this@UdpAudioSender.port)
+            socket.soTimeout = 0
+            socket.sendBufferSize = 256 * 1024
+        } catch (t: Throwable) {
+            socket.close()
+            throw t
+        }
     }
 
     private var sequence = 0

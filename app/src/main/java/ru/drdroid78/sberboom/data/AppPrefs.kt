@@ -2,9 +2,13 @@ package ru.drdroid78.sberboom.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Сохранённые настройки приложения. */
 class AppPrefs(context: Context) {
+    data class StoredSpeakerTarget(val host: String, val port: Int, val speakerId: String)
+
     private val sp: SharedPreferences =
         context.applicationContext.getSharedPreferences("sberboom_prefs", Context.MODE_PRIVATE)
 
@@ -37,6 +41,37 @@ class AppPrefs(context: Context) {
     var speakerId: String?
         get() = sp.getString(KEY_SPEAKER_ID, null)
         set(value) = sp.edit().putString(KEY_SPEAKER_ID, value).apply()
+
+    /** Дополнительные endpoint прямого fan-out. Секреты здесь не хранятся. */
+    var additionalSpeakerTargets: List<StoredSpeakerTarget>
+        get() {
+            val raw = sp.getString(KEY_ADDITIONAL_TARGETS, null) ?: return emptyList()
+            return runCatching {
+                val array = JSONArray(raw)
+                buildList {
+                    for (index in 0 until array.length()) {
+                        val item = array.optJSONObject(index) ?: continue
+                        val host = item.optString("host").trim()
+                        val port = item.optInt("port", 0)
+                        val id = item.optString("speakerId").trim()
+                        if (host.isNotEmpty() && port in 1..65535 && id.isNotEmpty()) {
+                            add(StoredSpeakerTarget(host, port, id))
+                        }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val array = JSONArray()
+            value.forEach { target ->
+                array.put(JSONObject().apply {
+                    put("host", target.host)
+                    put("port", target.port)
+                    put("speakerId", target.speakerId)
+                })
+            }
+            sp.edit().putString(KEY_ADDITIONAL_TARGETS, array.toString()).apply()
+        }
 
     private val secrets = SecurePrefs(sp)
     private fun endpoint(host: String, port: Int): String = "${host.trim().lowercase()}:$port"
@@ -96,6 +131,7 @@ class AppPrefs(context: Context) {
         private const val KEY_LAST_PORT = "last_port"
         private const val KEY_LAST_DEVICE = "last_device"
         private const val KEY_SPEAKER_ID = "speaker_id"
+        private const val KEY_ADDITIONAL_TARGETS = "additional_speaker_targets"
         private const val KEY_TOKEN = "pin_token"
         private const val KEY_JWT = "backend_jwt"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"

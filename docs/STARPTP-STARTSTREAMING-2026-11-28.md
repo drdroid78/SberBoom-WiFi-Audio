@@ -88,15 +88,15 @@ mono_timestamp = now_monotonic_ms + 400 + 512 / 48
 
 `StreamEngine`:
 
-1. Подключается к выбранному динамику по WebSocket/TLS.
-2. Запускает `StarPtpPeer` на UDP/4391 с явно выбранным peer.
-3. Ждёт свежую оценку до 2.5 секунд; без неё StartStreaming не отправляется.
+1. Подключается к выбранному динамику или ко всем выбранным endpoint по WebSocket/TLS.
+2. Для одного динамика запускает `StarPtpPeer` на UDP/4391; для нескольких — `StarPtpPeerGroup` на одном локальном UDP/4391 socket с демультиплексированием по source address и отдельными clock/sequence state.
+3. Ждёт свежую оценку каждого динамика до 2.5 секунд; без всех оценок StartStreaming не отправляется.
 4. Повторно проверяет свежесть непосредственно перед StartStreaming.
-5. Передаёт `clientId` как master/sender, `now + 410 ms` и один измеряемый `synced_masters` record.
+5. Передаёт `clientId` как master/sender, общий `now + 410 ms` и индивидуальный измеряемый `synced_masters` record для каждого динамика.
 6. Закрывает PTP socket при ошибке, отмене, остановке и shutdown.
-7. Во время активной сессии останавливает поток после трёх последовательных секундных проверок без свежей PTP-оценки.
+7. Во время активной сессии останавливает поток после трёх последовательных секундных проверок без свежей PTP-оценки хотя бы одного динамика.
 
-`Protocol.StartStreamingTiming` и `Protocol.syncedMaster()` покрыты unit/regression tests, включая отрицательный offset и сохраняемость повторяющегося поля.
+`Protocol.StartStreamingTiming` и `Protocol.syncedMaster()` покрыты unit/regression tests, включая отрицательный offset и сохраняемость повторяющегося поля. `MultiRoomTransportTest` проверяет независимые оценки двух peer на реальных loopback UDP sockets и идентичный fan-out Opus-пакетов на два получателя. Это JVM/loopback-проверка, не приёмка SberBoom.
 
 ## Непроверенное
 

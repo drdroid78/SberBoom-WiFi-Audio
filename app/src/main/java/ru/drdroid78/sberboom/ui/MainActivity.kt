@@ -11,6 +11,7 @@ import android.text.InputType
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +30,8 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import kotlinx.coroutines.launch
 import ru.drdroid78.sberboom.R
+import ru.drdroid78.sberboom.audio.MultiRoomPlan
+import ru.drdroid78.sberboom.audio.SpeakerTarget
 import ru.drdroid78.sberboom.audio.StreamEngine
 import ru.drdroid78.sberboom.data.AppPrefs
 import ru.drdroid78.sberboom.discovery.SpeakerDevice
@@ -64,6 +67,19 @@ class MainActivity : AppCompatActivity() {
     private var client: SberBoomClient? = null
     private var connectedName: String = ""
     private var pairDialog: AlertDialog? = null
+    private var multiDialog: AlertDialog? = null
+    private data class PendingTarget(val host: String, val port: Int, val speakerId: String)
+    private data class MultiSpeakerRow(
+        val root: LinearLayout,
+        val hostLayout: TextInputLayout,
+        val hostInput: TextInputEditText,
+        val portLayout: TextInputLayout,
+        val portInput: TextInputEditText,
+        val idLayout: TextInputLayout,
+        val idInput: TextInputEditText,
+        val removeButton: MaterialButton
+    )
+    private val pendingTargets = mutableListOf<PendingTarget>()
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -111,6 +127,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         prefs = AppPrefs(this)
+        pendingTargets.clear()
+        pendingTargets.addAll(prefs.additionalSpeakerTargets.map {
+            PendingTarget(it.host, it.port, it.speakerId)
+        })
 
         statusText = findViewById(R.id.statusText)
         deviceText = findViewById(R.id.deviceText)
@@ -143,6 +163,7 @@ class MainActivity : AppCompatActivity() {
         connectButton.setOnClickListener { connectCurrent() }
         probeButton.setOnClickListener { probeNetwork() }
         pairButton.setOnClickListener { pair() }
+        findViewById<MaterialButton>(R.id.multiSpeakerButton).setOnClickListener { showMultiSpeakerDialog() }
         findViewById<MaterialButton>(R.id.testToneButton).setOnClickListener { startTone() }
         findViewById<MaterialButton>(R.id.playFileButton).setOnClickListener {
             if (checkHost()) filePicker.launch(arrayOf("audio/*"))
@@ -220,6 +241,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pairDialog?.dismiss()
         pairDialog = null
+        multiDialog?.dismiss()
+        multiDialog = null
         runCatching { client?.close() }
         client = null
         super.onDestroy()
@@ -234,9 +257,15 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     StreamingService.stats.collect { stats ->
                         if (stats.uptimeMs > 0) {
+                            val active = StreamingService.engineState.value as? StreamEngine.State.Streaming
+                            val targetSuffix = if (active != null && active.targetCount > 1) {
+                                "\n" + active.hosts.mapIndexed { index, host ->
+                                    "$host:${active.udpPorts.getOrElse(index) { active.udpPort }}"
+                                }.joinToString(" · ")
+                            } else ""
                             streamParams.text = getString(
                                 R.string.params_value, 48_000, 2, "Opus"
-                            ) + "\n" + "UDP: ${stats.packets} пакетов, ${stats.bytes} байт, " +
+                            ) + targetSuffix + "\n" + "UDP: ${stats.packets} пакетов, ${stats.bytes} байт, " +
                                 "${stats.uptimeMs / 1000} с"
                         }
                     }
@@ -257,9 +286,13 @@ class MainActivity : AppCompatActivity() {
             }
             is StreamEngine.State.Streaming -> {
                 statusText.text = getString(R.string.status_streaming)
-                deviceText.text = "${state.host} · UDP ${state.udpPort} · ${state.source}"
+                deviceText.text = "${state.host} · UDP ${state.udpPort} · ${state.source}" +
+                    if (state.targetCount > 1) "\n" + getString(R.string.multi_speaker_count, state.targetCount) else ""
                 streamParams.text = getString(R.string.params_value, 48_000, 2, "Opus") +
-                    if (!state.jwtUsed) "\n" + getString(R.string.jwt_missing) else ""
+                    (if (state.targetCount > 1) "\n" + state.hosts.mapIndexed { index, host ->
+                        "$host:${state.udpPorts.getOrElse(index) { state.udpPort }}"
+                    }.joinToString(" · ") else "") +
+                    (if (!state.jwtUsed) "\n" + getString(R.string.jwt_missing) else "")
                 if (!state.jwtUsed) toast(getString(R.string.stream_not_confirmed))
             }
             is StreamEngine.State.Error -> {
@@ -535,6 +568,221 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showMultiSpeakerDialog() {
+        val padding = (24 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding / 2, padding, 0)
+        }
+        val countText = TextView(this)
+        val rowsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            addView(
+                rowsContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val addButton = MaterialButton(this).apply {
+            setText(R.string.multi_speaker_add)
+        }
+        root.addView(countText)
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        root.addView(
+            addButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = padding / 2 }
+        )
+
+        val rows = mutableListOf<MultiSpeakerRow>()
+        fun refreshRows() {
+            countText.text = getString(R.string.multi_speaker_count, rows.size + 1)
+            addButton.isEnabled = rows.size < MultiRoomPlan.MAX_TARGETS - 1
+        }
+
+        fun addInput(
+            label: String,
+            initial: String,
+            inputType: Int,
+            parent: LinearLayout
+        ): Pair<TextInputLayout, TextInputEditText> {
+            val layout = TextInputLayout(this).apply {
+                hint = label
+                boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            }
+            val input = TextInputEditText(this).apply {
+                this.inputType = inputType
+                maxLines = 1
+                setText(initial)
+            }
+            layout.addView(
+                input,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            parent.addView(
+                layout,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            return layout to input
+        }
+
+        fun addRow(target: PendingTarget? = null) {
+            if (rows.size >= MultiRoomPlan.MAX_TARGETS - 1) {
+                toast(getString(R.string.multi_speaker_limit, MultiRoomPlan.MAX_TARGETS))
+                return
+            }
+            val rowRoot = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, padding / 2, 0, padding / 2)
+            }
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            val title = TextView(this).apply {
+                text = getString(R.string.multi_speaker_target, rows.size + 2)
+            }
+            val remove = MaterialButton(this).apply {
+                setText(R.string.multi_speaker_remove)
+                isAllCaps = false
+            }
+            header.addView(
+                title,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            header.addView(remove)
+            rowRoot.addView(
+                header,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            val (hostLayout, hostInput) = addInput(
+                getString(R.string.multi_speaker_host),
+                target?.host.orEmpty(),
+                InputType.TYPE_CLASS_TEXT,
+                rowRoot
+            )
+            val (portLayout, portInput) = addInput(
+                getString(R.string.multi_speaker_port),
+                (target?.port ?: prefs.lastPort).toString(),
+                InputType.TYPE_CLASS_NUMBER,
+                rowRoot
+            ).also { (layout, input) ->
+                input.filters = arrayOf(InputFilter.LengthFilter(5))
+            }
+            val (idLayout, idInput) = addInput(
+                getString(R.string.multi_speaker_id),
+                target?.speakerId.orEmpty(),
+                InputType.TYPE_CLASS_TEXT,
+                rowRoot
+            )
+            val row = MultiSpeakerRow(
+                rowRoot, hostLayout, hostInput, portLayout, portInput, idLayout, idInput, remove
+            )
+            rows += row
+            rowsContainer.addView(row.root)
+            remove.setOnClickListener {
+                rowsContainer.removeView(row.root)
+                rows.remove(row)
+                refreshRows()
+            }
+            refreshRows()
+        }
+
+        addButton.setOnClickListener { addRow() }
+        pendingTargets.forEach { addRow(it) }
+        refreshRows()
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.multi_speaker_title)
+            .setMessage(R.string.multi_speaker_message)
+            .setView(root)
+            .setPositiveButton(R.string.multi_speaker_save, null)
+            .setNeutralButton(R.string.multi_speaker_clear, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        multiDialog = dialog
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                rows.forEach {
+                    it.hostLayout.error = null
+                    it.portLayout.error = null
+                    it.idLayout.error = null
+                }
+                val parsed = ArrayList<PendingTarget>(rows.size)
+                val primaryHost = manualHost.text?.toString()?.trim().orEmpty()
+                val seen = mutableSetOf("${primaryHost.lowercase()}:${prefs.lastPort}")
+                var invalid = false
+                rows.forEach { row ->
+                    val host = row.hostInput.text?.toString()?.trim().orEmpty()
+                    val port = row.portInput.text?.toString()?.trim()?.toIntOrNull()
+                    val id = row.idInput.text?.toString()?.trim().orEmpty()
+                    if (host.isBlank() || port == null || port !in 1..65535 || id.isBlank()) {
+                        row.hostLayout.error = getString(R.string.multi_speaker_invalid)
+                        invalid = true
+                        return@forEach
+                    }
+                    val endpoint = "${host.lowercase()}:$port"
+                    if (!seen.add(endpoint)) {
+                        row.hostLayout.error = getString(R.string.multi_speaker_duplicate)
+                        invalid = true
+                        return@forEach
+                    }
+                    val authError = ru.drdroid78.sberboom.protocol.JwtInfo.validationError(
+                        prefs.jwtFor(host, port)
+                    )
+                    if (authError != null) {
+                        row.hostLayout.error = getString(R.string.multi_speaker_auth_missing, "$host:$port")
+                        invalid = true
+                        return@forEach
+                    }
+                    parsed += PendingTarget(host, port, id)
+                }
+                if (invalid) return@setOnClickListener
+                pendingTargets.clear()
+                pendingTargets.addAll(parsed)
+                prefs.additionalSpeakerTargets = parsed.map {
+                    AppPrefs.StoredSpeakerTarget(it.host, it.port, it.speakerId)
+                }
+                toast(getString(R.string.settings_saved))
+                dialog.dismiss()
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                pendingTargets.clear()
+                prefs.additionalSpeakerTargets = emptyList()
+                rows.toList().forEach { row ->
+                    rowsContainer.removeView(row.root)
+                    rows.remove(row)
+                }
+                refreshRows()
+            }
+        }
+        dialog.setOnDismissListener {
+            if (multiDialog === dialog) multiDialog = null
+        }
+        dialog.show()
+    }
+
     private suspend fun applyVolume(value: Int) {
         val c = client ?: return
         if (!c.host.equals(manualHost.text?.toString()?.trim(), ignoreCase = true) || c.port != prefs.lastPort) return
@@ -568,15 +816,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkHost(): Boolean {
         val host = manualHost.text?.toString()?.trim().orEmpty()
+        val port = prefs.lastPort
         if (host.isBlank()) {
             toast(getString(R.string.manual_host_hint))
             return false
         }
-        val authError = ru.drdroid78.sberboom.protocol.JwtInfo.validationError(prefs.jwtFor(host, prefs.lastPort))
+        val primaryId = speakerId.text?.toString()?.trim().orEmpty()
+        val authError = ru.drdroid78.sberboom.protocol.JwtInfo.validationError(prefs.jwtFor(host, port))
         if (authError != null) { toast(authError); return false }
-        if (speakerId.text.isNullOrBlank()) {
+        if (primaryId.isBlank()) {
             toast(getString(R.string.speaker_id_required))
             return false
+        }
+        if (pendingTargets.isNotEmpty()) {
+            val targets = listOf(SpeakerTarget(host, port, primaryId)) + pendingTargets.map {
+                SpeakerTarget(it.host, it.port, it.speakerId)
+            }
+            try {
+                MultiRoomPlan.validate(targets)
+            } catch (e: IllegalArgumentException) {
+                toast(e.message.orEmpty())
+                return false
+            }
+            for (target in pendingTargets) {
+                val targetAuthError = ru.drdroid78.sberboom.protocol.JwtInfo.validationError(
+                    prefs.jwtFor(target.host, target.port)
+                )
+                if (targetAuthError != null) {
+                    toast(getString(R.string.multi_speaker_auth_missing, "${target.host}:${target.port}"))
+                    return false
+                }
+            }
         }
         return true
     }
@@ -590,6 +860,20 @@ class MainActivity : AppCompatActivity() {
             putExtra(StreamingService.EXTRA_PORT, port)
             putExtra(StreamingService.EXTRA_SPEAKER_ID, speakerId.text?.toString()?.trim().orEmpty())
             putExtra(StreamingService.EXTRA_VOLUME, volumeSlider.value.toInt())
+            if (pendingTargets.isNotEmpty()) {
+                putStringArrayListExtra(
+                    StreamingService.EXTRA_ADDITIONAL_HOSTS,
+                    ArrayList(pendingTargets.map { it.host })
+                )
+                putIntegerArrayListExtra(
+                    StreamingService.EXTRA_ADDITIONAL_PORTS,
+                    ArrayList(pendingTargets.map { it.port })
+                )
+                putStringArrayListExtra(
+                    StreamingService.EXTRA_ADDITIONAL_SPEAKER_IDS,
+                    ArrayList(pendingTargets.map { it.speakerId })
+                )
+            }
         }
     }
 

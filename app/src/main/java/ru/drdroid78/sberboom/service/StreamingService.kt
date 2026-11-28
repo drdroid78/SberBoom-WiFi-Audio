@@ -33,6 +33,7 @@ import ru.drdroid78.sberboom.R
 import ru.drdroid78.sberboom.audio.FilePcmSource
 import ru.drdroid78.sberboom.audio.PcmSource
 import ru.drdroid78.sberboom.audio.PlaybackCaptureSource
+import ru.drdroid78.sberboom.audio.SpeakerTarget
 import ru.drdroid78.sberboom.audio.StreamEngine
 import ru.drdroid78.sberboom.audio.ToneSource
 import ru.drdroid78.sberboom.data.AppPrefs
@@ -49,8 +50,13 @@ class StreamingService : Service() {
     private lateinit var engine: StreamEngine
     private var projection: MediaProjection? = null
     private var startJob: Job? = null
+    private var stopJob: Job? = null
+    // Только принятый новый запуск меняет поколение; старый stop-waiter тогда станет no-op.
+    private var sessionGeneration = 0L
+    // stopSelf(startId) должен видеть даже отклонённый start command, иначе сервис может остаться foreground.
+    private var lastStartId = 0
     private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() { startJob?.cancel(); engine.stop(); stopSelf() }
+        override fun onStop() { requestStop() }
     }
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -60,15 +66,18 @@ class StreamingService : Service() {
         super.onCreate()
         engine = StreamEngine(applicationContext)
         createChannel()
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             engine.state.collect { st ->
                 _engineState.value = st
                 updateNotification(st)
-                if (st is StreamEngine.State.Error) {
-                    DiagLog.e(st.message)
-                    if (foregroundStarted) stopSelf()
+                if (stopJob?.isActive != true && startJob?.isCompleted == true) {
+                    if (st is StreamEngine.State.Error) {
+                        DiagLog.e(st.message)
+                        stopServiceIfCurrent(sessionGeneration)
+                    } else if (st is StreamEngine.State.Idle) {
+                        stopServiceIfCurrent(sessionGeneration)
+                    }
                 }
-                if (st is StreamEngine.State.Idle && foregroundStarted && startJob?.isCompleted == true) stopSelf()
             }
         }
         scope.launch {
@@ -77,32 +86,28 @@ class StreamingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         val action = intent?.action ?: ACTION_STOP
         if (action == ACTION_STOP) {
-            startJob?.cancel()
-            engine.stop()
-            scope.launch {
-                kotlinx.coroutines.withTimeoutOrNull(2500) {
-                    while (engine.state.value !is StreamEngine.State.Idle && engine.state.value !is StreamEngine.State.Error) {
-                        kotlinx.coroutines.delay(50)
-                    }
-                }
-                stopForegroundCompat()
-                stopSelf()
-            }
+            requestStop()
             return START_NOT_STICKY
         }
 
-        if (startJob?.isActive == true || engine.state.value is StreamEngine.State.Streaming) {
+        val state = engine.state.value
+        if (startJob?.isActive == true ||
+            (state !is StreamEngine.State.Idle && state !is StreamEngine.State.Error)
+        ) {
             DiagLog.w("Остановите текущую сессию перед новым запуском")
             return START_NOT_STICKY
         }
+        stopJob?.cancel()
+        val generation = ++sessionGeneration
         val capture = action == ACTION_START_CAPTURE
         try {
             startForegroundCompat(if (capture) "Захват аудио" else "Поток на динамик", capture)
         } catch (t: Exception) {
             DiagLog.e("Не удалось запустить foreground-сервис: ${t.message}", t)
-            stopSelf()
+            stopServiceIfCurrent(generation)
             return START_NOT_STICKY
         }
 
@@ -113,7 +118,14 @@ class StreamingService : Service() {
         val volume = intent?.getIntExtra(EXTRA_VOLUME, prefs.lastVolume) ?: prefs.lastVolume
         if (host.isNullOrBlank()) {
             DiagLog.e("Не задан адрес динамика")
-            stopSelf()
+            stopServiceIfCurrent(generation)
+            return START_NOT_STICKY
+        }
+        val additionalTargets = try {
+            readAdditionalTargets(intent, prefs)
+        } catch (t: IllegalArgumentException) {
+            DiagLog.e("Некорректный список дополнительных динамиков: ${t.message}")
+            stopServiceIfCurrent(generation)
             return START_NOT_STICKY
         }
 
@@ -121,67 +133,112 @@ class StreamingService : Service() {
 
         startJob = scope.launch {
             try {
-            val source: PcmSource = when (action) {
-                ACTION_START_TONE -> ToneSource()
-                ACTION_START_FILE -> {
-                    val uri = intent?.getStringExtra(EXTRA_URI)?.let(Uri::parse)
-                    if (uri == null) {
-                        DiagLog.e("Не выбран файл")
-                        stopSelf()
-                        return@launch
+                val source: PcmSource = when (action) {
+                    ACTION_START_TONE -> ToneSource()
+                    ACTION_START_FILE -> {
+                        val uri = intent?.getStringExtra(EXTRA_URI)?.let(Uri::parse)
+                        if (uri == null) {
+                            DiagLog.e("Не выбран файл")
+                            stopServiceIfCurrent(generation)
+                            return@launch
+                        }
+                        FilePcmSource(applicationContext, uri)
                     }
-                    FilePcmSource(applicationContext, uri)
+                    ACTION_START_CAPTURE -> {
+                        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+                        @Suppress("DEPRECATION")
+                        val data = intent?.getParcelableExtra(EXTRA_PROJECTION_DATA) as? Intent
+                        if (resultCode == 0 || data == null) {
+                            DiagLog.e("Нет разрешения MediaProjection")
+                            stopServiceIfCurrent(generation)
+                            return@launch
+                        }
+                        val mgr = getSystemService(MediaProjectionManager::class.java)
+                        val mp = mgr.getMediaProjection(resultCode, data)
+                        if (mp == null) {
+                            DiagLog.e("MediaProjection не создан")
+                            stopServiceIfCurrent(generation)
+                            return@launch
+                        }
+                        mp.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+                        projection = mp
+                        PlaybackCaptureSource(mp)
+                    }
+                    else -> ToneSource()
                 }
-                ACTION_START_CAPTURE -> {
-                    val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-                    @Suppress("DEPRECATION")
-                    val data = intent?.getParcelableExtra(EXTRA_PROJECTION_DATA) as? Intent
-                    if (resultCode == 0 || data == null) {
-                        DiagLog.e("Нет разрешения MediaProjection")
-                        stopSelf()
-                        return@launch
-                    }
-                    val mgr = getSystemService(MediaProjectionManager::class.java)
-                    val mp = mgr.getMediaProjection(resultCode, data)
-                    if (mp == null) {
-                        DiagLog.e("MediaProjection не создан")
-                        stopSelf()
-                        return@launch
-                    }
-                    mp.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
-                    projection = mp
-                    PlaybackCaptureSource(mp)
-                }
-                else -> ToneSource()
-            }
 
-            val config = StreamEngine.Config(
-                host = host,
-                wsPort = port,
-                speakerId = speakerId,
-                pinToken = prefs.tokenFor(host, port),
-                jwt = prefs.jwtFor(host, port),
-                volume = volume,
-                source = source,
-                clientName = prefs.clientName,
-                clientId = prefs.clientId,
-                certificatePin = prefs.certificatePinFor(host, port)
-            )
-            val result = engine.start(config)
-            if (result.isFailure) {
-                DiagLog.e("Поток не запущен: ${result.exceptionOrNull()?.message}")
-                stopForegroundCompat()
-                stopSelf()
-            }
+                val config = StreamEngine.Config(
+                    host = host,
+                    wsPort = port,
+                    speakerId = speakerId,
+                    pinToken = prefs.tokenFor(host, port),
+                    jwt = prefs.jwtFor(host, port),
+                    volume = volume,
+                    source = source,
+                    clientName = prefs.clientName,
+                    clientId = prefs.clientId,
+                    certificatePin = prefs.certificatePinFor(host, port),
+                    additionalTargets = additionalTargets
+                )
+                val result = engine.start(config)
+                if (result.isFailure) {
+                    DiagLog.e("Поток не запущен: ${result.exceptionOrNull()?.message}")
+                    stopServiceIfCurrent(generation)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Exception) {
                 DiagLog.e("Ошибка подготовки аудио: ${t.message}", t)
-                stopForegroundCompat()
-                stopSelf()
+                stopServiceIfCurrent(generation)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun requestStop() {
+        val generation = sessionGeneration
+        startJob?.cancel()
+        engine.stop()
+        stopJob?.cancel()
+        stopJob = scope.launch(Dispatchers.Main.immediate) {
+            kotlinx.coroutines.withTimeoutOrNull(2_500) {
+                while (engine.state.value !is StreamEngine.State.Idle &&
+                    engine.state.value !is StreamEngine.State.Error
+                ) {
+                    kotlinx.coroutines.delay(50)
+                }
+            }
+            stopServiceIfCurrent(generation)
+        }
+    }
+
+    private fun stopServiceIfCurrent(generation: Long) {
+        Handler(Looper.getMainLooper()).post {
+            if (sessionGeneration != generation) return@post
+            stopForegroundCompat()
+            if (lastStartId > 0) stopSelf(lastStartId) else stopSelf()
+        }
+    }
+
+    private fun readAdditionalTargets(intent: Intent?, prefs: AppPrefs): List<SpeakerTarget> {
+        val hosts = intent?.getStringArrayListExtra(EXTRA_ADDITIONAL_HOSTS) ?: return emptyList()
+        val ports = intent.getIntegerArrayListExtra(EXTRA_ADDITIONAL_PORTS)
+        val ids = intent.getStringArrayListExtra(EXTRA_ADDITIONAL_SPEAKER_IDS)
+        require(ports == null || ports.size == hosts.size) { "Список портов не совпадает со списком адресов" }
+        require(ids == null || ids.size == hosts.size) { "Список ID не совпадает со списком адресов" }
+        return hosts.mapIndexed { index, rawHost ->
+            val host = rawHost.trim()
+            val port = ports?.get(index) ?: prefs.lastPort
+            require(host.isNotEmpty() && port in 1..65535) { "Некорректный endpoint ${index + 1}" }
+            SpeakerTarget(
+                host = host,
+                wsPort = port,
+                speakerId = ids?.get(index).orEmpty(),
+                pinToken = prefs.tokenFor(host, port),
+                jwt = prefs.jwtFor(host, port),
+                certificatePin = prefs.certificatePinFor(host, port)
+            )
+        }
     }
 
     private fun acquireLocks() {
@@ -277,6 +334,7 @@ class StreamingService : Service() {
 
     override fun onDestroy() {
         startJob?.cancel()
+        stopJob?.cancel()
         engine.shutdown()
         stopForegroundCompat()
         scope.cancel()
@@ -298,6 +356,9 @@ class StreamingService : Service() {
         const val EXTRA_URI = "uri"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
+        const val EXTRA_ADDITIONAL_HOSTS = "additional_hosts"
+        const val EXTRA_ADDITIONAL_PORTS = "additional_ports"
+        const val EXTRA_ADDITIONAL_SPEAKER_IDS = "additional_speaker_ids"
 
         private const val CHANNEL_ID = "sberboom_stream"
         private const val NOTIFICATION_ID = 1001
