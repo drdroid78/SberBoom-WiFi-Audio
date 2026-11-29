@@ -239,7 +239,8 @@ class StreamEngine(private val context: Context) {
                             intervalUs = 20_000,
                             onError = { DiagLog.e("StarPTP: ${it.message}") },
                             allowAlternateSourcePort = config.pinAudioTest,
-                            onDiagnostic = { if (config.pinAudioTest) DiagLog.i(it) }
+                            onDiagnostic = { if (config.pinAudioTest) DiagLog.i(it) },
+                            allowRttEstimate = config.pinAudioTest
                         )
                         SinglePtpSession(peer, runtimes.single())
                     } else {
@@ -310,7 +311,7 @@ class StreamEngine(private val context: Context) {
                     val offsetMs = Protocol.StartStreamingTiming.offsetMs(estimate.localMinusRemoteUs)
                     DiagLog.i(
                         "StarPTP ${runtime.target.host}: offset=$offsetMs ms, " +
-                            "path=${estimate.pathDelayUs / 1_000L} ms, samples=${estimate.samples}; звук не подтверждён"
+                            "path=${estimate.pathDelayUs / 1_000L} ms, samples=${estimate.samples}, mode=${if (estimate.approximate) "RTT (приблизительно)" else "Sync"}; звук не подтверждён"
                     )
                     Protocol.starCommandAudioStart(
                         masterId,

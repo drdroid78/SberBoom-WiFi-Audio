@@ -19,7 +19,8 @@ class StarPtpPeer(
     private val intervalUs: Long = 200_000,
     private val onError: (Exception) -> Unit = {},
     private val allowAlternateSourcePort: Boolean = false,
-    private val onDiagnostic: (String) -> Unit = {}
+    private val onDiagnostic: (String) -> Unit = {},
+    private val allowRttEstimate: Boolean = false
 ) : Closeable {
     init {
         require(!peer.isUnresolved && intervalUs in 20_000..1_000_000)
@@ -28,7 +29,7 @@ class StarPtpPeer(
     }
     private val closed = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
-    private val clock = StarPtpClock()
+    private val clock = StarPtpClock(allowRttEstimate = allowRttEstimate)
     private var worker: Thread? = null
     fun estimate(): StarPtpClock.Estimate? = clock.estimate(nowUs())
 
@@ -52,7 +53,7 @@ class StarPtpPeer(
         var sent = 0L
         var lastPort = 0
         var reportAt = next + 1_000_000L
-        fun report() = onDiagnostic("StarPTP: tx=$sent sync=$syncRx delayReq=$reqRx delayResp=$respRx samples=$good dropped=$rejected srcPort=$lastPort")
+        fun report() = onDiagnostic("StarPTP: tx=$sent sync=$syncRx delayReq=$reqRx delayResp=$respRx samples=$good dropped=$rejected srcPort=$lastPort mode=${clock.estimate(nowUs())?.let { if (it.approximate) "RTT" else "Sync" } ?: "none"}")
         try {
             onDiagnostic("StarPTP socket local=${socket.localPort}, peer=${peer.port}")
             while (!closed.get()) {
