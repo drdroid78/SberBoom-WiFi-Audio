@@ -18,6 +18,7 @@ import ru.drdroid78.sberboom.data.AppPrefs
 import ru.drdroid78.sberboom.protocol.Protocol
 import ru.drdroid78.sberboom.protocol.SberBoomClient
 import ru.drdroid78.sberboom.service.StreamingService
+import ru.drdroid78.sberboom.util.DiagLog
 
 /** Deliberately small physical-device interoperability test; does not claim audible playback. */
 class BridgeTestActivity : AppCompatActivity() {
@@ -118,6 +119,7 @@ class BridgeTestActivity : AppCompatActivity() {
         start.isEnabled = false
         errorShown = false
         status.text = "Подключение TLS"
+        DiagLog.i("Начат тест SberBoom")
         pairing = lifecycleScope.launch {
             var launched = false
             try {
@@ -142,6 +144,7 @@ class BridgeTestActivity : AppCompatActivity() {
                 c.close()
                 client = null
                 status.text = "Сопряжение подтверждено. Запуск тестовой мелодии..."
+                DiagLog.i("Сопряжение и контрольный запрос подтверждены")
                 StreamingService.start(this@BridgeTestActivity, Intent(this@BridgeTestActivity, StreamingService::class.java).apply {
                     action = StreamingService.ACTION_START_TEST
                     putExtra(StreamingService.EXTRA_HOST, ip)
@@ -154,6 +157,7 @@ class BridgeTestActivity : AppCompatActivity() {
             catch (e: Exception) {
                 errorShown = true
                 status.text = e.message ?: "Ошибка теста"
+                DiagLog.e("Ошибка теста: ${e.message}")
             } finally {
                 client?.close()
                 client = null

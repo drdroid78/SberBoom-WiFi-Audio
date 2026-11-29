@@ -237,7 +237,9 @@ class StreamEngine(private val context: Context) {
                             ptpSocket,
                             runtimes.single().ptpAddress,
                             intervalUs = 20_000,
-                            onError = { DiagLog.e("StarPTP: ${it.message}") }
+                            onError = { DiagLog.e("StarPTP: ${it.message}") },
+                            allowAlternateSourcePort = config.pinAudioTest,
+                            onDiagnostic = { if (config.pinAudioTest) DiagLog.i(it) }
                         )
                         SinglePtpSession(peer, runtimes.single())
                     } else {
@@ -412,6 +414,7 @@ class StreamEngine(private val context: Context) {
                 withContext(NonCancellable) { terminate(ticket, null) }
                 throw e
             } catch (e: Exception) {
+                DiagLog.e("Ошибка аудиосессии: ${e.message}")
                 withContext(NonCancellable) { terminate(ticket, e.message ?: "Ошибка аудиосессии") }
                 Result.failure(e)
             } finally {

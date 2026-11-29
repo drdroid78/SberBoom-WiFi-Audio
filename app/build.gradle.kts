@@ -11,8 +11,8 @@ android {
         applicationId = "ru.drdroid78.sberboom"
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.0.2-bridge-test"
+        versionCode = 7
+        versionName = "1.0.3-bridge-test"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("ru", "en")
     }

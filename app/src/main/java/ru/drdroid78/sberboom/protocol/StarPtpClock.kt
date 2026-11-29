@@ -13,7 +13,7 @@ class StarPtpClock(private val maxAgeUs: Long = 2_000_000, private val minSample
     private data class Pending(val sequence: Int, val sentUs: Long)
     private data class Sample(val offset: Long, val delay: Long, val measured: Long)
     private var sync: Sync? = null
-    private var request: Pending? = null
+    private val requests = LinkedHashMap<Int, Pending>()
     private val samples = java.util.ArrayDeque<Sample>()
 
     @Synchronized fun onSync(remoteSentUs: Long, localReceivedUs: Long) {
@@ -22,12 +22,12 @@ class StarPtpClock(private val maxAgeUs: Long = 2_000_000, private val minSample
     }
     @Synchronized fun onDelayRequest(sequence: Int, localSentUs: Long) {
         require(sequence in 0..65535)
-        request = Pending(sequence, localSentUs)
+        requests.entries.removeAll { localSentUs - it.value.sentUs > maxAgeUs }
+        if (requests.size >= 128) requests.remove(requests.keys.first())
+        requests[sequence] = Pending(sequence, localSentUs)
     }
     @Synchronized fun onDelayResponse(sequence: Int, remoteReceivedUs: Long, localReceivedUs: Long): Boolean {
-        val pending = request ?: return false
-        if (pending.sequence != sequence) return false
-        request = null
+        val pending = requests.remove(sequence) ?: return false
         val forward = sync ?: return false
         if (localReceivedUs < pending.sentUs || localReceivedUs < forward.receivedUs ||
             localReceivedUs - pending.sentUs > maxAgeUs || localReceivedUs - forward.receivedUs > maxAgeUs) return false
