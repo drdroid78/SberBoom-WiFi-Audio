@@ -9,13 +9,17 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import kotlinx.coroutines.launch
 import ru.drdroid78.sberboom.audio.StreamEngine
 import ru.drdroid78.sberboom.data.AppPrefs
 import ru.drdroid78.sberboom.protocol.Protocol
+import ru.drdroid78.sberboom.protocol.SpeakerCertificate
 import ru.drdroid78.sberboom.protocol.SberBoomClient
 import ru.drdroid78.sberboom.service.StreamingService
 import ru.drdroid78.sberboom.util.DiagLog
@@ -24,7 +28,6 @@ import ru.drdroid78.sberboom.util.DiagLog
 class BridgeTestActivity : AppCompatActivity() {
     private lateinit var prefs: AppPrefs
     private lateinit var host: EditText
-    private lateinit var cert: EditText
     private lateinit var status: TextView
     private lateinit var counts: TextView
     private lateinit var start: Button
@@ -49,12 +52,6 @@ class BridgeTestActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_PHONE
             setSingleLine(true)
             setText(prefs.lastHost.orEmpty())
-            layout.addView(this)
-        }
-        cert = EditText(this).apply {
-            hint = "SHA-256 TLS сертификата (64 знака)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setText(prefs.lastHost?.let { prefs.certificatePinFor(it, Protocol.DEFAULT_PORT) }.orEmpty())
             layout.addView(this)
         }
         start = Button(this).apply {
@@ -106,14 +103,9 @@ class BridgeTestActivity : AppCompatActivity() {
         if (pairing?.isActive == true || StreamingService.engineState.value is StreamEngine.State.Streaming ||
             StreamingService.engineState.value is StreamEngine.State.Connecting) return
         val ip = host.text.toString().trim()
-        val fingerprint = cert.text.toString().trim().replace(":", "").lowercase()
         if (!ip.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) ||
             ip.split('.').any { it.toIntOrNull()?.let { n -> n !in 0..255 } != false }) {
             status.text = "Введите IPv4 адрес собственной колонки"
-            return
-        }
-        if (!fingerprint.matches(Regex("[0-9a-f]{64}"))) {
-            status.text = "Введите проверенный SHA-256 сертификата колонки"
             return
         }
         start.isEnabled = false
@@ -125,7 +117,13 @@ class BridgeTestActivity : AppCompatActivity() {
             try {
                 prefs.lastHost = ip
                 prefs.lastPort = Protocol.DEFAULT_PORT
-                prefs.setCertificatePin(ip, Protocol.DEFAULT_PORT, fingerprint)
+                val fingerprint = prefs.certificatePinFor(ip, Protocol.DEFAULT_PORT) ?: run {
+                    status.text = "Получение сертификата колонки"
+                    val observed = SpeakerCertificate.fetch(ip, Protocol.DEFAULT_PORT)
+                    check(confirmCertificate(ip, observed)) { "Доверие к сертификату не подтверждено" }
+                    prefs.setCertificatePin(ip, Protocol.DEFAULT_PORT, observed)
+                    observed
+                }
                 val c = SberBoomClient(ip, Protocol.DEFAULT_PORT, prefs.clientName, prefs.clientId, fingerprint)
                 client = c
                 c.setToken(prefs.tokenFor(ip, Protocol.DEFAULT_PORT))
@@ -165,6 +163,27 @@ class BridgeTestActivity : AppCompatActivity() {
             }
         }
     }
+
+    // First connection only: the observed fingerprint is not an authenticated identity.
+    // The following SberBoomClient connection enforces the saved certificate pin.
+    private suspend fun confirmCertificate(ip: String, fingerprint: String): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Доверять колонке?")
+                .setMessage("IP: $ip\nОтпечаток SHA-256:\n$fingerprint\n\nПодтвердите только свою колонку в доверенной локальной сети. Если есть ранее проверенный отпечаток, сравните его.")
+                .setPositiveButton("Доверять") { _, _ ->
+                    if (continuation.isActive) continuation.resume(true)
+                }
+                .setNegativeButton("Отмена") { _, _ ->
+                    if (continuation.isActive) continuation.resume(false)
+                }
+                .setOnCancelListener {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+                .create()
+            continuation.invokeOnCancellation { runOnUiThread { dialog.dismiss() } }
+            if (continuation.isActive) dialog.show()
+        }
 
     private fun halt() {
         pairing?.cancel()
