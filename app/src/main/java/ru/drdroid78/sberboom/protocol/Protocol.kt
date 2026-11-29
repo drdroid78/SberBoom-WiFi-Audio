@@ -255,6 +255,9 @@ object Protocol {
         innerField: Int,
         inner: ByteArray
     ): ByteArray = Tlv.concat(
+        // Ghidra #61 confirms Source.Local oneof case 4. BaseCommand.source=1
+        // is a wire-layout hypothesis pending descriptor/device verification.
+        Tlv.fieldBytes(1, Tlv.fieldBytes(1, Tlv.fieldBytes(4, ByteArray(0)))),
         Tlv.fieldString(AUDIO_FIELD_MASTER_DEVICE_ID, masterDeviceId),
         Tlv.fieldString(AUDIO_FIELD_MR_SESSION_ID, mrSessionId),
         Tlv.fieldString(AUDIO_FIELD_SENDER_DEVICE_ID, senderDeviceId),

@@ -33,6 +33,7 @@ import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import ru.drdroid78.sberboom.util.DiagLog
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
@@ -142,12 +143,14 @@ class SberBoomClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (pinAudioTest) DiagLog.e("WSS failure: ${t.javaClass.simpleName}, HTTP=${response?.code}")
                 _state.value = ConnectionState.DISCONNECTED
                 if (!connected.isCompleted) connected.complete(Result.failure(t))
                 failPending(t)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (pinAudioTest) DiagLog.w("WSS closed: code=$code")
                 _state.value = ConnectionState.DISCONNECTED
                 failPending(IllegalStateException("WebSocket closed: $code $reason"))
             }
@@ -175,6 +178,15 @@ class SberBoomClient(
         }
         val msgId = envelope.str(Protocol.ENV_MSG_ID)
         val requestData = envelope.nested(Protocol.ENV_REQUEST_DATA) ?: emptyMap()
+        if (pinAudioTest) {
+            val related = msgId != null && starPending.containsKey(msgId)
+            val fields = envelope.entries.joinToString(",") { (tag, value) ->
+                if (value is ByteArray) "$tag:bytes(${value.size})" else "$tag:${value.javaClass.simpleName}"
+            }
+            DiagLog.i("WSS RX bytes=${bytes.size} type=${envelope.long(Protocol.ENV_TYPE)} " +
+                "request=${envelope.long(Protocol.ENV_IS_REQUEST)} correlated=$related " +
+                "code=${if (related) envelope.long(Protocol.RESPONSE_CODE) else null} fields=$fields")
+        }
 
         if (msgId != null && envelope.long(Protocol.ENV_IS_REQUEST) != 1L) {
             if (envelope.long(Protocol.ENV_TYPE) != Protocol.TYPE_STAR_COMMAND) {
@@ -182,6 +194,7 @@ class SberBoomClient(
             } else {
                 val reply = StreamReplyPolicy.parseAck(envelope, msgId, bytes.size)
                 if (reply != null) starPending.remove(msgId)?.complete(reply)
+                else if (pinAudioTest && starPending.containsKey(msgId)) DiagLog.w("WSS: correlated StarCommand response has unexpected structure")
             }
         }
 
@@ -261,7 +274,13 @@ class SberBoomClient(
         starPending[msgId] = waiter
         try {
             if (!ws.send(envelope.toByteString())) throw IllegalStateException("send failed")
-            return withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (pinAudioTest) DiagLog.i("StarCommand TX type=$tokenType bytes=${envelope.size}")
+            val reply = withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (pinAudioTest) {
+                if (reply == null) DiagLog.w("StarCommand: no valid correlated ACK within ${timeoutMs} ms")
+                else DiagLog.i("StarCommand ACK code=${reply.code} bytes=${reply.rawSize}")
+            }
+            return reply
         } finally {
             starPending.remove(msgId, waiter)
         }

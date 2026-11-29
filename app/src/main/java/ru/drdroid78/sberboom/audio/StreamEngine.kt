@@ -333,7 +333,9 @@ class StreamEngine(private val context: Context) {
                 checkStarting()
                 replies.forEachIndexed { index, reply ->
                     require(reply?.accepted == true) {
-                        "StartStreaming ${runtimes[index].target.host}: нет успешного ответа; UDP не запущен"
+                        "StartStreaming ${runtimes[index].target.host}: " +
+                            (if (reply == null) "нет корректного ACK" else "отказ, код ${reply.code}") +
+                            "; UDP не запущен"
                     }
                 }
                 if (!gate.activate(ticket)) throw kotlinx.coroutines.CancellationException("Сессия отменена")
