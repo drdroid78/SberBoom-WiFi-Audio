@@ -84,16 +84,25 @@ CI APK:
 
 Скачанные артефакты `SberBoom-WiFi-Audio-rc5-debug` и `android-test-and-lint-reports`, run/job JSON и текстовые логи сохранены в `artifacts/handoff-rc5/ci/rc5/run-46201969331/`. SHA-256 APK повторно вычислен локально и совпал с CI `SHA256SUMS.txt`; JDK 17 `apksigner` подтвердил подпись, строки `aapt2 dump badging` совпали с CI. Это подтверждает стандартную CI-сборку, но не аппаратное воспроизведение звука.
 
-## Аппаратная приёмка
+## LIVE LAN — 29.11.2026
 
-Не выполнена: в текущей среде нет физической большой SberBoom SBDV-00090, второго принятого устройства и ADB peer-устройства. Не подтверждены:
+Read-only проверка обнаружила две реальные SberBoom в текущей сети Windows:
 
-- реальный backend JWT с правами на аудиосессию;
-- PIN/TLS/metadata/volume на SberBoom;
+- `10.113.80.248` — `SberBoom`, firmware `1.105.38`, TCP/20000, TLS 1.3, self-signed Ed25519, certificate SHA-256 `c38e631465b14128a46d8b08bc53080a7aba7cdbccc3134098a2dc93f62cfece`.
+- `10.113.80.121` — `SberBoom2`, firmware `1.105.38`, TCP/20000, TLS 1.3, self-signed RSA-2048, certificate SHA-256 `206183ee1eb303326f7c437888ea8d946849a96dd5b6fa2e8a97fe9f184b6dcc`.
+
+Оба endpoint приняли WebSocket upgrade с HTTP 101. GetMetadata без PIN token не был принят ни одним. StarPTP UDP/4391 probe за 3 секунды не получил ответов — это inconclusive, а не доказательство отсутствия PTP. PIN pairing, StartStreaming и UDP audio не запускались. SSDP не дал ответов; `adb devices` пуст. Полный лог: `artifacts/verification/rc5/live-lan-discovery-2026-11-29.txt`.
+
+## Аппаратная приёмка звука
+
+Не выполнена. Колонки доступны в LAN, но ADB peer отсутствует и авторизованная аудиосессия не установлена. Не подтверждены:
+
+- пользовательская PIN-сессия и легальный backend JWT с правами на аудиосессию;
+- PIN/TLS pin/metadata/volume на SberBoom;
 - StarPTP estimate и StartStreaming ACK от колонки;
 - UDP-приём и слышимый Opus-звук;
 - stop/pause/resume, 30 минут, screen-off, Wi-Fi loss/recovery;
 - прямой поток на два физических динамика;
 - штатная облачная стереопара и мультирум.
 
-Чек-лист: `docs/INSTALL-AND-CONNECT.md`. Общая матрица: `docs/PROJECT-STATUS-2026-11-29.md`. Прямой режим: `docs/DIRECT-MULTI-SPEAKER-RC5.md`.
+Сетевая доступность и WebSocket 101 не являются доказательством авторизации или звука. Чек-лист: `docs/INSTALL-AND-CONNECT.md`. Общая матрица: `docs/PROJECT-STATUS-2026-11-29.md`. Прямой режим: `docs/DIRECT-MULTI-SPEAKER-RC5.md`.
