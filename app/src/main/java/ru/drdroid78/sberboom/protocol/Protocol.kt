@@ -150,22 +150,24 @@ object Protocol {
 
     /**
      * Конверт для StarCommand (SberCastMessage.type = STAR_COMMAND).
-     * token_type = 0 (BACKEND_JWT) — обязательное условие приёма на динамике.
+     * Production default is backend JWT; a physically paired PIN token is a separate interoperability test, not a confirmed audio permission.
      */
     fun starCommandEnvelope(
         msgId: String,
         starCommand: ByteArray,
         token: String?,
         clientName: String,
-        clientId: String
+        clientId: String,
+        tokenType: Long = TOKEN_TYPE_BACKEND_JWT
     ): ByteArray {
+        require(tokenType == TOKEN_TYPE_BACKEND_JWT || tokenType == TOKEN_TYPE_PIN)
         val starData = Tlv.fieldBytes(1, starCommand) // CastStarCommandData.data
         val parts = ArrayList<ByteArray>(8)
         parts += Tlv.fieldVarint(ENV_TYPE, TYPE_STAR_COMMAND)
         parts += Tlv.fieldString(ENV_MSG_ID, msgId)
         if (!token.isNullOrEmpty()) parts += Tlv.fieldString(ENV_TOKEN, token)
         parts += Tlv.fieldBytes(ENV_STAR_COMMAND_DATA, starData)
-        parts += Tlv.fieldVarint(ENV_TOKEN_TYPE, TOKEN_TYPE_BACKEND_JWT)
+        parts += Tlv.fieldVarint(ENV_TOKEN_TYPE, tokenType)
         parts += Tlv.fieldString(ENV_CLIENT_NAME, clientName)
         parts += Tlv.fieldVarint(ENV_IS_REQUEST, 1)
         parts += Tlv.fieldString(ENV_CLIENT_ID, clientId)

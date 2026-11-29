@@ -1,6 +1,10 @@
 package ru.drdroid78.sberboom.protocol
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,7 +48,8 @@ class SberBoomClient(
     val port: Int = Protocol.DEFAULT_PORT,
     val clientName: String = "SberBoom Wi-Fi Audio",
     val clientId: String = UUID.randomUUID().toString(),
-    val certificatePin: String? = null
+    val certificatePin: String? = null,
+    private val pinAudioTest: Boolean = false
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<ByteArray>>()
@@ -242,10 +247,16 @@ class SberBoomClient(
         timeoutMs: Long = 4_000
     ): StreamReplyPolicy.Ack? {
         val ws = webSocket ?: throw IllegalStateException("not connected")
-        val token = jwt?.trim()?.removePrefix("Bearer ") ?: return null
-        if (JwtInfo.validationError(token) != null) return null
+        val token = if (pinAudioTest) {
+            pinToken?.takeIf { it.isNotBlank() } ?: return null
+        } else {
+            val value = jwt?.trim()?.removePrefix("Bearer ") ?: return null
+            if (JwtInfo.validationError(value) != null) return null
+            value
+        }
+        val tokenType = if (pinAudioTest) Protocol.TOKEN_TYPE_PIN else Protocol.TOKEN_TYPE_BACKEND_JWT
         val msgId = UUID.randomUUID().toString()
-        val envelope = Protocol.starCommandEnvelope(msgId, starCommand, token, clientName, clientId)
+        val envelope = Protocol.starCommandEnvelope(msgId, starCommand, token, clientName, clientId, tokenType)
         val waiter = CompletableDeferred<StreamReplyPolicy.Ack>()
         starPending[msgId] = waiter
         try {
@@ -359,6 +370,47 @@ class SberBoomClient(
             PinPairingPolicy.ConfirmResult.State.INVALID_RESPONSE -> PairResult.Error(
                 "Некорректный ответ ConfirmPinConnect", PairError.INVALID_RESPONSE
             )
+        }
+    }
+
+    /** Physical-button pairing, as documented by sboom_ha. Never treats a session ID as a token. */
+    suspend fun pairByButton(onWaiting: () -> Unit): String = coroutineScope {
+        check(isConnected)
+        check(certificatePin?.isNotBlank() == true) { "Для сопряжения нужен проверенный SHA-256 сертификата" }
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(60_000) {
+                var granted: String? = null
+                events.first { body ->
+                    val start = body.nested(Protocol.OP_PIN_CONNECT)
+                    val confirm = body.nested(Protocol.OP_CONFIRM_PIN_CONNECT)
+                    if (start != null) {
+                        when (start.long(1)) {
+                            1L -> onWaiting()
+                            2L -> {
+                                // An existing token is accepted only if already held by this client.
+                                val existing = pinToken
+                                if (!existing.isNullOrBlank()) granted = existing
+                            }
+                            3L, 4L, 5L -> error("Колонка отклонила сопряжение: статус ${start.long(1)}")
+                        }
+                    }
+                    if (confirm != null) {
+                        check(confirm.long(1) == 1L) { "Подтверждение кнопкой отклонено: статус ${confirm.long(1)}" }
+                        granted = confirm.str(2)?.takeIf { it.length >= 16 }
+                            ?: error("Колонка не выдала токен")
+                    }
+                    granted != null
+                }
+                granted
+            } ?: error("Нет подтверждения кнопкой + за 60 секунд")
+        }
+        try {
+            fire(Protocol.op(Protocol.OP_PIN_CONNECT))
+            val token = result.await()
+            pinToken = token
+            token
+        } finally {
+            result.cancel()
         }
     }
 

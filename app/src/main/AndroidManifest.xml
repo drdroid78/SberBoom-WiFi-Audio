@@ -27,7 +27,7 @@
         tools:targetApi="34">
 
         <activity
-            android:name=".ui.MainActivity"
+            android:name=".ui.BridgeTestActivity"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>

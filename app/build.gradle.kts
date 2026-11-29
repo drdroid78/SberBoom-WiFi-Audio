@@ -11,8 +11,8 @@ android {
         applicationId = "ru.drdroid78.sberboom"
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.1-rc5"
+        versionCode = 6
+        versionName = "1.0.2-bridge-test"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("ru", "en")
     }
@@ -23,7 +23,7 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = ".bridgetest"
         }
     }
 
