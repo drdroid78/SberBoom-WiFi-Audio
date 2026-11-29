@@ -269,7 +269,8 @@ class SberBoomClient(
         }
         val tokenType = if (pinAudioTest) Protocol.TOKEN_TYPE_PIN else Protocol.TOKEN_TYPE_BACKEND_JWT
         val msgId = UUID.randomUUID().toString()
-        val envelope = Protocol.starCommandEnvelope(msgId, starCommand, token, clientName, clientId, tokenType)
+        val outgoing = if (pinAudioTest) Protocol.withLocalAudioSource(starCommand) else starCommand
+        val envelope = Protocol.starCommandEnvelope(msgId, outgoing, token, clientName, clientId, tokenType)
         val waiter = CompletableDeferred<StreamReplyPolicy.Ack>()
         starPending[msgId] = waiter
         try {

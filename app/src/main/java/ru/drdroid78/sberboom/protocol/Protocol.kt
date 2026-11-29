@@ -255,14 +255,21 @@ object Protocol {
         innerField: Int,
         inner: ByteArray
     ): ByteArray = Tlv.concat(
-        // Ghidra #61 confirms Source.Local oneof case 4. BaseCommand.source=1
-        // is a wire-layout hypothesis pending descriptor/device verification.
-        Tlv.fieldBytes(1, Tlv.fieldBytes(1, Tlv.fieldBytes(4, ByteArray(0)))),
         Tlv.fieldString(AUDIO_FIELD_MASTER_DEVICE_ID, masterDeviceId),
         Tlv.fieldString(AUDIO_FIELD_MR_SESSION_ID, mrSessionId),
         Tlv.fieldString(AUDIO_FIELD_SENDER_DEVICE_ID, senderDeviceId),
         Tlv.fieldBytes(innerField, inner)
     )
+
+    /** Experimental local-source layout, used only by the explicit bridge test.
+     * Ghidra #61 confirms Source.Local case 4; BaseCommand.source tag 1 is
+     * an unverified wire hypothesis. Existing production messages are unchanged.
+     */
+    fun withLocalAudioSource(starCommand: ByteArray): ByteArray {
+        val audio = Tlv.decode(starCommand).bytes(STAR_FIELD_AUDIO_STREAM) ?: return starCommand
+        val base = Tlv.fieldBytes(1, Tlv.fieldBytes(1, Tlv.fieldBytes(4, ByteArray(0))))
+        return Tlv.fieldBytes(STAR_FIELD_AUDIO_STREAM, Tlv.concat(base, audio))
+    }
 
     fun starCommandAudioStart(
         masterDeviceId: String,

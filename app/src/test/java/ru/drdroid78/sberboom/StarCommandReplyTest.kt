@@ -13,7 +13,9 @@ class StarCommandReplyTest {
         assertNull(StreamReplyPolicy.parseAck(response - 3, "request", 10))
     }
     @Test fun localSourceLayoutInTestCommand() {
-        val audio = Tlv.decode(Protocol.starCommandAudioStart("m", "s", "u", "{}")).nested(160)!!
+        val original = Protocol.starCommandAudioStart("m", "s", "u", "{}")
+        assertNull(Tlv.decode(original).nested(160)!!.bytes(1))
+        val audio = Tlv.decode(Protocol.withLocalAudioSource(original)).nested(160)!!
         assertArrayEquals(byteArrayOf(0x0a, 0x02, 0x22, 0x00), audio.bytes(1)!!)
     }
 }
