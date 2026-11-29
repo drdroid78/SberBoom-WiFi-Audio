@@ -79,7 +79,8 @@ class StreamEngine(private val context: Context) {
         val clientName: String,
         val clientId: String,
         val certificatePin: String? = null,
-        val additionalTargets: List<SpeakerTarget> = emptyList()
+        val additionalTargets: List<SpeakerTarget> = emptyList(),
+        val pinAudioTest: Boolean = false
     ) {
         fun resolvedTargets(): List<SpeakerTarget> = buildList {
             add(
@@ -173,13 +174,20 @@ class StreamEngine(private val context: Context) {
                     "Не задан ID устройства-источника"
                 }
                 targets.forEach { target ->
-                    JwtInfo.validationError(target.jwt)?.let { throw IllegalStateException("${target.host}: $it") }
+                    if (config.pinAudioTest) {
+                        require(!target.pinToken.isNullOrBlank() && !target.certificatePin.isNullOrBlank()) {
+                            "Требуется штатное сопряжение и проверенный TLS-сертификат"
+                        }
+                    } else {
+                        JwtInfo.validationError(target.jwt)?.let { throw IllegalStateException("${target.host}: $it") }
+                    }
                 }
                 val sourceDeviceId = config.clientId.trim()
                 masterId = sourceDeviceId
                 senderId = sourceDeviceId
                 _state.value = State.Connecting("Подключение к ${targets.size} динамик(ам)")
 
+                val ptpPort = if (config.pinAudioTest) 10001 else StarPtpPacket.PORT
                 val runtimes = targets.map { target ->
                     RuntimeTarget(
                         target = target,
@@ -188,11 +196,12 @@ class StreamEngine(private val context: Context) {
                             target.wsPort,
                             config.clientName,
                             sourceDeviceId,
-                            target.certificatePin
+                            target.certificatePin,
+                            config.pinAudioTest
                         ),
                         ptpAddress = InetSocketAddress(
                             InetAddress.getByName(target.host),
-                            StarPtpPacket.PORT
+                            ptpPort
                         ),
                         sessionId = Protocol.newSessionId()
                     ).also { it.client.setTokens(target.pinToken, target.jwt) }
@@ -220,7 +229,7 @@ class StreamEngine(private val context: Context) {
 
                 val ptpSocket = DatagramSocket(null).apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(StarPtpPacket.PORT))
+                    bind(InetSocketAddress(ptpPort))
                 }
                 val ptp = try {
                     if (runtimes.size == 1) {
@@ -228,7 +237,10 @@ class StreamEngine(private val context: Context) {
                             ptpSocket,
                             runtimes.single().ptpAddress,
                             intervalUs = 20_000,
-                            onError = { DiagLog.e("StarPTP: ${it.message}") }
+                            onError = { DiagLog.e("StarPTP: ${it.message}") },
+                            allowAlternateSourcePort = config.pinAudioTest,
+                            onDiagnostic = { if (config.pinAudioTest) DiagLog.i(it) },
+                            allowRttEstimate = config.pinAudioTest
                         )
                         SinglePtpSession(peer, runtimes.single())
                     } else {
@@ -246,12 +258,14 @@ class StreamEngine(private val context: Context) {
                 }
                 ptpSession = ptp
                 ptp.start()
-                withTimeoutOrNull(2_500) {
+                _state.value = State.Connecting("StarPTP UDP/$ptpPort: синхронизация")
+                val ptpWait = if (config.pinAudioTest) 12_000L else 2_500L
+                withTimeoutOrNull(ptpWait) {
                     while (runtimes.any { ptp.estimate(it) == null }) delay(25)
                 }
                 checkStarting()
                 require(runtimes.all { ptp.estimate(it) != null }) {
-                    "StarPTP не синхронизирован на всех динамиках за 2.5 с; StartStreaming не отправлен"
+                    "StarPTP UDP/$ptpPort: нет полной оценки часов за ${ptpWait / 1000.0} с; StartStreaming не отправлен"
                 }
 
                 // Prepare local resources before requesting remote state. A failed encoder/file must not start any speaker.
@@ -297,7 +311,7 @@ class StreamEngine(private val context: Context) {
                     val offsetMs = Protocol.StartStreamingTiming.offsetMs(estimate.localMinusRemoteUs)
                     DiagLog.i(
                         "StarPTP ${runtime.target.host}: offset=$offsetMs ms, " +
-                            "path=${estimate.pathDelayUs / 1_000L} ms, samples=${estimate.samples}; звук не подтверждён"
+                            "path=${estimate.pathDelayUs / 1_000L} ms, samples=${estimate.samples}, mode=${if (estimate.approximate) "RTT (приблизительно)" else "Sync"}; звук не подтверждён"
                     )
                     Protocol.starCommandAudioStart(
                         masterId,
@@ -310,6 +324,7 @@ class StreamEngine(private val context: Context) {
                 }
                 if (!gate.markStartSent(ticket)) throw kotlinx.coroutines.CancellationException("Остановка перед StartStreaming")
                 runtimes.forEach { it.startAttempted = true }
+                _state.value = State.Connecting("StartStreaming: ожидается ответ колонки")
                 val replies = coroutineScope {
                     runtimes.mapIndexed { index, runtime ->
                         async { runtime.client.sendStarCommand(commands[index], 4_000) }
@@ -318,7 +333,9 @@ class StreamEngine(private val context: Context) {
                 checkStarting()
                 replies.forEachIndexed { index, reply ->
                     require(reply?.accepted == true) {
-                        "StartStreaming ${runtimes[index].target.host}: нет успешного ответа; UDP не запущен"
+                        "StartStreaming ${runtimes[index].target.host}: " +
+                            (if (reply == null) "нет корректного ACK" else "отказ, код ${reply.code}") +
+                            "; UDP не запущен"
                     }
                 }
                 if (!gate.activate(ticket)) throw kotlinx.coroutines.CancellationException("Сессия отменена")
@@ -328,7 +345,7 @@ class StreamEngine(private val context: Context) {
                     config.host,
                     out.destinationPort,
                     config.source.description,
-                    true,
+                    !config.pinAudioTest,
                     runtimes.size,
                     runtimes.map { it.target.host },
                     ports
@@ -371,7 +388,7 @@ class StreamEngine(private val context: Context) {
                         delay(1_000)
                         if (!gate.isActive(ticket)) break
                         val disconnected = runtimes.firstOrNull {
-                            !it.client.isConnected || JwtInfo.validationError(it.target.jwt) != null
+                            !it.client.isConnected || (!config.pinAudioTest && JwtInfo.validationError(it.target.jwt) != null)
                         }
                         if (disconnected != null) {
                             requestStop(ticket, "Соединение потеряно или JWT истёк: ${disconnected.target.host}")
@@ -400,6 +417,7 @@ class StreamEngine(private val context: Context) {
                 withContext(NonCancellable) { terminate(ticket, null) }
                 throw e
             } catch (e: Exception) {
+                DiagLog.e("Ошибка аудиосессии: ${e.message}")
                 withContext(NonCancellable) { terminate(ticket, e.message ?: "Ошибка аудиосессии") }
                 Result.failure(e)
             } finally {

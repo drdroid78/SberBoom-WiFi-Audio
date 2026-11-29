@@ -36,8 +36,9 @@ import ru.drdroid78.sberboom.audio.PlaybackCaptureSource
 import ru.drdroid78.sberboom.audio.SpeakerTarget
 import ru.drdroid78.sberboom.audio.StreamEngine
 import ru.drdroid78.sberboom.audio.ToneSource
+import ru.drdroid78.sberboom.audio.LoopingTestTrack
 import ru.drdroid78.sberboom.data.AppPrefs
-import ru.drdroid78.sberboom.ui.MainActivity
+import ru.drdroid78.sberboom.ui.BridgeTestActivity
 import ru.drdroid78.sberboom.util.DiagLog
 
 /**
@@ -134,6 +135,7 @@ class StreamingService : Service() {
         startJob = scope.launch {
             try {
                 val source: PcmSource = when (action) {
+                    ACTION_START_TEST -> LoopingTestTrack()
                     ACTION_START_TONE -> ToneSource()
                     ACTION_START_FILE -> {
                         val uri = intent?.getStringExtra(EXTRA_URI)?.let(Uri::parse)
@@ -178,7 +180,8 @@ class StreamingService : Service() {
                     clientName = prefs.clientName,
                     clientId = prefs.clientId,
                     certificatePin = prefs.certificatePinFor(host, port),
-                    additionalTargets = additionalTargets
+                    additionalTargets = additionalTargets,
+                    pinAudioTest = action == ACTION_START_TEST
                 )
                 val result = engine.start(config)
                 if (result.isFailure) {
@@ -303,7 +306,7 @@ class StreamingService : Service() {
 
     private fun buildNotification(text: String): Notification {
         val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, BridgeTestActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stop = PendingIntent.getService(
@@ -344,6 +347,7 @@ class StreamingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_START_TEST = "ru.drdroid78.sberboom.START_TEST"
         const val ACTION_START_TONE = "ru.drdroid78.sberboom.START_TONE"
         const val ACTION_START_FILE = "ru.drdroid78.sberboom.START_FILE"
         const val ACTION_START_CAPTURE = "ru.drdroid78.sberboom.START_CAPTURE"

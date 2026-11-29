@@ -11,10 +11,13 @@ object StreamReplyPolicy {
         if (expectedId.isEmpty() || envelope.str(Protocol.ENV_MSG_ID) != expectedId ||
             envelope.long(Protocol.ENV_TYPE) != Protocol.TYPE_STAR_COMMAND ||
             (envelope[Protocol.ENV_IS_REQUEST] != null && envelope.long(Protocol.ENV_IS_REQUEST) != 0L)) return null
-        val response = envelope.nested(Protocol.RESPONSE_STAR_DATA) ?: return null
         val code = if (envelope[Protocol.RESPONSE_CODE] == null) 0L
             else envelope.long(Protocol.RESPONSE_CODE) ?: return null
-        return Ack(code, response.str(1), rawSize)
+        val response = envelope.nested(Protocol.RESPONSE_STAR_DATA)
+        // Explicit correlated rejection may have no response body.
+        // Success still requires the expected StarCommand response field.
+        if (response == null && code == Protocol.RESPONSE_OK) return null
+        return Ack(code, response?.str(1), rawSize)
     }
 
     /** For a separate session event, not a SberCast response envelope. */

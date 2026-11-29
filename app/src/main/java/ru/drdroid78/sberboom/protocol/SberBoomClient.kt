@@ -1,6 +1,10 @@
 package ru.drdroid78.sberboom.protocol
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +33,7 @@ import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import ru.drdroid78.sberboom.util.DiagLog
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
@@ -44,7 +49,8 @@ class SberBoomClient(
     val port: Int = Protocol.DEFAULT_PORT,
     val clientName: String = "SberBoom Wi-Fi Audio",
     val clientId: String = UUID.randomUUID().toString(),
-    val certificatePin: String? = null
+    val certificatePin: String? = null,
+    private val pinAudioTest: Boolean = false
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<ByteArray>>()
@@ -137,12 +143,14 @@ class SberBoomClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (pinAudioTest) DiagLog.e("WSS failure: ${t.javaClass.simpleName}, HTTP=${response?.code}")
                 _state.value = ConnectionState.DISCONNECTED
                 if (!connected.isCompleted) connected.complete(Result.failure(t))
                 failPending(t)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (pinAudioTest) DiagLog.w("WSS closed: code=$code")
                 _state.value = ConnectionState.DISCONNECTED
                 failPending(IllegalStateException("WebSocket closed: $code $reason"))
             }
@@ -170,6 +178,15 @@ class SberBoomClient(
         }
         val msgId = envelope.str(Protocol.ENV_MSG_ID)
         val requestData = envelope.nested(Protocol.ENV_REQUEST_DATA) ?: emptyMap()
+        if (pinAudioTest) {
+            val related = msgId != null && starPending.containsKey(msgId)
+            val fields = envelope.entries.joinToString(",") { (tag, value) ->
+                if (value is ByteArray) "$tag:bytes(${value.size})" else "$tag:${value.javaClass.simpleName}"
+            }
+            DiagLog.i("WSS RX bytes=${bytes.size} type=${envelope.long(Protocol.ENV_TYPE)} " +
+                "request=${envelope.long(Protocol.ENV_IS_REQUEST)} correlated=$related " +
+                "code=${if (related) envelope.long(Protocol.RESPONSE_CODE) else null} fields=$fields")
+        }
 
         if (msgId != null && envelope.long(Protocol.ENV_IS_REQUEST) != 1L) {
             if (envelope.long(Protocol.ENV_TYPE) != Protocol.TYPE_STAR_COMMAND) {
@@ -177,6 +194,7 @@ class SberBoomClient(
             } else {
                 val reply = StreamReplyPolicy.parseAck(envelope, msgId, bytes.size)
                 if (reply != null) starPending.remove(msgId)?.complete(reply)
+                else if (pinAudioTest && starPending.containsKey(msgId)) DiagLog.w("WSS: correlated StarCommand response has unexpected structure")
             }
         }
 
@@ -242,15 +260,28 @@ class SberBoomClient(
         timeoutMs: Long = 4_000
     ): StreamReplyPolicy.Ack? {
         val ws = webSocket ?: throw IllegalStateException("not connected")
-        val token = jwt?.trim()?.removePrefix("Bearer ") ?: return null
-        if (JwtInfo.validationError(token) != null) return null
+        val token = if (pinAudioTest) {
+            pinToken?.takeIf { it.isNotBlank() } ?: return null
+        } else {
+            val value = jwt?.trim()?.removePrefix("Bearer ") ?: return null
+            if (JwtInfo.validationError(value) != null) return null
+            value
+        }
+        val tokenType = if (pinAudioTest) Protocol.TOKEN_TYPE_PIN else Protocol.TOKEN_TYPE_BACKEND_JWT
         val msgId = UUID.randomUUID().toString()
-        val envelope = Protocol.starCommandEnvelope(msgId, starCommand, token, clientName, clientId)
+        val outgoing = if (pinAudioTest) Protocol.withLocalAudioSource(starCommand) else starCommand
+        val envelope = Protocol.starCommandEnvelope(msgId, outgoing, token, clientName, clientId, tokenType)
         val waiter = CompletableDeferred<StreamReplyPolicy.Ack>()
         starPending[msgId] = waiter
         try {
             if (!ws.send(envelope.toByteString())) throw IllegalStateException("send failed")
-            return withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (pinAudioTest) DiagLog.i("StarCommand TX type=$tokenType bytes=${envelope.size}")
+            val reply = withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (pinAudioTest) {
+                if (reply == null) DiagLog.w("StarCommand: no valid correlated ACK within ${timeoutMs} ms")
+                else DiagLog.i("StarCommand ACK code=${reply.code} bytes=${reply.rawSize}")
+            }
+            return reply
         } finally {
             starPending.remove(msgId, waiter)
         }
@@ -359,6 +390,47 @@ class SberBoomClient(
             PinPairingPolicy.ConfirmResult.State.INVALID_RESPONSE -> PairResult.Error(
                 "Некорректный ответ ConfirmPinConnect", PairError.INVALID_RESPONSE
             )
+        }
+    }
+
+    /** Physical-button pairing, as documented by sboom_ha. Never treats a session ID as a token. */
+    suspend fun pairByButton(onWaiting: () -> Unit): String = coroutineScope {
+        check(isConnected)
+        check(certificatePin?.isNotBlank() == true) { "Для сопряжения нужен проверенный SHA-256 сертификата" }
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(60_000) {
+                var granted: String? = null
+                events.first { body ->
+                    val start = body.nested(Protocol.OP_PIN_CONNECT)
+                    val confirm = body.nested(Protocol.OP_CONFIRM_PIN_CONNECT)
+                    if (start != null) {
+                        when (start.long(1)) {
+                            1L -> onWaiting()
+                            2L -> {
+                                // An existing token is accepted only if already held by this client.
+                                val existing = pinToken
+                                if (!existing.isNullOrBlank()) granted = existing
+                            }
+                            3L, 4L, 5L -> error("Колонка отклонила сопряжение: статус ${start.long(1)}")
+                        }
+                    }
+                    if (confirm != null) {
+                        check(confirm.long(1) == 1L) { "Подтверждение кнопкой отклонено: статус ${confirm.long(1)}" }
+                        granted = confirm.str(2)?.takeIf { it.length >= 16 }
+                            ?: error("Колонка не выдала токен")
+                    }
+                    granted != null
+                }
+                granted
+            } ?: error("Нет подтверждения кнопкой + за 60 секунд")
+        }
+        try {
+            fire(Protocol.op(Protocol.OP_PIN_CONNECT))
+            val token = result.await()
+            pinToken = token
+            token
+        } finally {
+            result.cancel()
         }
     }
 

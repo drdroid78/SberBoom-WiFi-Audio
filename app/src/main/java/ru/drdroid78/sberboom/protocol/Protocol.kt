@@ -150,22 +150,24 @@ object Protocol {
 
     /**
      * Конверт для StarCommand (SberCastMessage.type = STAR_COMMAND).
-     * token_type = 0 (BACKEND_JWT) — обязательное условие приёма на динамике.
+     * Production default is backend JWT; a physically paired PIN token is a separate interoperability test, not a confirmed audio permission.
      */
     fun starCommandEnvelope(
         msgId: String,
         starCommand: ByteArray,
         token: String?,
         clientName: String,
-        clientId: String
+        clientId: String,
+        tokenType: Long = TOKEN_TYPE_BACKEND_JWT
     ): ByteArray {
+        require(tokenType == TOKEN_TYPE_BACKEND_JWT || tokenType == TOKEN_TYPE_PIN)
         val starData = Tlv.fieldBytes(1, starCommand) // CastStarCommandData.data
         val parts = ArrayList<ByteArray>(8)
         parts += Tlv.fieldVarint(ENV_TYPE, TYPE_STAR_COMMAND)
         parts += Tlv.fieldString(ENV_MSG_ID, msgId)
         if (!token.isNullOrEmpty()) parts += Tlv.fieldString(ENV_TOKEN, token)
         parts += Tlv.fieldBytes(ENV_STAR_COMMAND_DATA, starData)
-        parts += Tlv.fieldVarint(ENV_TOKEN_TYPE, TOKEN_TYPE_BACKEND_JWT)
+        parts += Tlv.fieldVarint(ENV_TOKEN_TYPE, tokenType)
         parts += Tlv.fieldString(ENV_CLIENT_NAME, clientName)
         parts += Tlv.fieldVarint(ENV_IS_REQUEST, 1)
         parts += Tlv.fieldString(ENV_CLIENT_ID, clientId)
@@ -258,6 +260,16 @@ object Protocol {
         Tlv.fieldString(AUDIO_FIELD_SENDER_DEVICE_ID, senderDeviceId),
         Tlv.fieldBytes(innerField, inner)
     )
+
+    /** Experimental local-source layout, used only by the explicit bridge test.
+     * Ghidra #61 confirms Source.Local case 4; BaseCommand.source tag 1 is
+     * an unverified wire hypothesis. Existing production messages are unchanged.
+     */
+    fun withLocalAudioSource(starCommand: ByteArray): ByteArray {
+        val audio = Tlv.decode(starCommand).bytes(STAR_FIELD_AUDIO_STREAM) ?: return starCommand
+        val base = Tlv.fieldBytes(1, Tlv.fieldBytes(1, Tlv.fieldBytes(4, ByteArray(0))))
+        return Tlv.fieldBytes(STAR_FIELD_AUDIO_STREAM, Tlv.concat(base, audio))
+    }
 
     fun starCommandAudioStart(
         masterDeviceId: String,
